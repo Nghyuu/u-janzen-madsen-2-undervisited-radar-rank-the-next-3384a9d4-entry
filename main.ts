@@ -1,80 +1,76 @@
-// Undervisited Radar: rank the games most likely to pass 100,000 visits
-// within 30 days of the snapshot.
+// Undervisited Radar: rank the next Roblox breakout.
 //
-// Idea, in brief. A breakout needs a high *sustained* daily rate, not a
-// one-day spike. So for each eligible game (visits < 25,000) I measure:
-//   - its steady level: the median of its last 7 daily visits. The median
-//     ignores a single huge day, so spike games do not fool it.
-//   - its sustained growth: the log-slope of daily visits over the first
-//     half of the window and over the second half, separately. Only growth
-//     that shows up in BOTH halves counts, so I take the smaller of the
-//     two slopes. A game that only jumped in the last few days, or only
-//     grew long ago and has since flattened, scores near zero here.
-//   - its staying power: favorites / visits and average session length,
-//     which nudge the projection up or down a little.
-// The 30-day projection is 30 * level * growthMultiplier * quality, where
-// the multiplier is exp(16 * sustainedSlope) capped at 25. One guard on
-// that multiplier: a game with fewer than 7 days of nonzero history has
-// its slope measured over just a few points, so a steep-looking launch
-// can fake a huge multiplier. For those short-history games the cap is 5
-// instead of 25, which keeps genuine launches in play without letting a
-// four-day ramp top the whole ranking. I rank games by projection /
-// (100,000 - visits) and keep those at or above 0.9, at most ten,
-// likeliest first.
+// Reads one snapshot {"snapshot_date", "games": [...]} from the input
+// directory and writes {"ranked": [...]} (at most 10 eligible game ids,
+// likeliest first) to the output directory.
 //
-// A whole-week gate decides the no-breakout weeks: when the established
-// games (25,000 visits or more, which can never break out) are themselves
-// shrinking - their last-3-days total under 93% of their first-3-days
-// total - the platform is in a dead week and nothing is picked, so the
-// answer is the empty list that scores 1 on such a week.
+// How it works
+// -----------
+// * Eligibility: a game is eligible when its total visits are under 25,000.
+// * Level: the median of the last 7 daily visit counts — a spike-proof
+//   read of how many visits the game draws on a typical recent day.
+// * Growth: the daily counts are cut into four blocks (days 0-2, 3-6,
+//   7-9, 10-13) and the log-slope between consecutive block means is
+//   computed (means taken over nonzero days only, so a game released
+//   part-way through the window is not punished for its pre-release
+//   zeros). The growth used is the SMALLEST of those slopes: a game
+//   only counts as a grower when every part of its window grew, so a
+//   one-day spike that fades cannot fake a trend.
+// * Projection: the level is grown by that daily rate for 30 days and
+//   the 30 daily values are summed. The daily rate is capped so the
+//   day-30 level is at most 25x the current level (5x when the game
+//   has fewer than 7 nonzero days, i.e. a very young launch).
+// * Quality: staying power shows in the favorites share and the
+//   session length, so the projection is scaled by
+//   clamp(0.6 + 8 * favorites/visits + 0.02 * avg_session_min, 0.6, 1.7).
+// * Ranking: games are ranked by projection / (100,000 - visits) —
+//   the share of the remaining distance to 100k the projection would
+//   cover — and only those scoring at least 0.7 are listed, at most 10.
+// * Dead-week gate: when the established games (25,000+ visits) are
+//   themselves shrinking — their last-3-days total under 93% of their
+//   first-3-days total — the whole platform is in a dead week and the
+//   answer is the empty list, the only answer that can pass such a week.
+//
+// The program is deterministic (no randomness) and uses Node stdlib only.
 
-import { readdirSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from "node:fs";
-import { join } from "node:path";
+import * as fs from "node:fs";
+import * as path from "node:path";
 
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR || "/input";
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-const TARGET = 100000;
-const ELIGIBLE_BELOW = 25000;
+const ELIGIBLE_MAX = 25000;
+const BREAKOUT_AT = 100000;
+const HORIZON_DAYS = 30;
+const LEVEL_CAP = 25;
+const NEW_GAME_CAP = 5;
+const NEW_GAME_NONZERO_DAYS = 7;
+const SCORE_THRESHOLD = 0.7;
 const MAX_PICKS = 10;
-const PICK_RATIO = 0.9;
-const GROWTH_SLOPE = 16;
-const GROWTH_CAP = 25;
-const SHORT_HISTORY_CAP = 5;
-const SHORT_HISTORY_DAYS = 7;
-const DEAD_WEEK_DRIFT = 0.93;
+const DEAD_WEEK_RATIO = 0.93;
 
 function median(values: number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
-  const n = sorted.length;
-  if (n === 0) return 0;
-  if (n % 2 === 1) return sorted[(n - 1) / 2];
-  return (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+  const mid = sorted.length >> 1;
+  if (sorted.length % 2 === 1) return sorted[mid];
+  return (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-// Log-linear slope of log(value) against day index, using only the
-// positive days. Returns NaN when fewer than two positive days exist.
-function logSlope(days: number[], values: number[]): number {
-  const points: Array<[number, number]> = [];
-  for (let i = 0; i < values.length; i++) {
-    if (values[i] > 0) points.push([days[i], Math.log(values[i])]);
+function mean(values: number[]): number {
+  if (values.length === 0) return 0;
+  let total = 0;
+  for (const v of values) total += v;
+  return total / values.length;
+}
+
+// Mean of the nonzero entries; 0 when there are none.
+function nonzeroMean(values: number[]): number {
+  let total = 0;
+  let count = 0;
+  for (const v of values) {
+    if (v > 0) {
+      total += v;
+      count += 1;
+    }
   }
-  if (points.length < 2) return NaN;
-  let mx = 0;
-  let my = 0;
-  for (const [x, y] of points) {
-    mx += x;
-    my += y;
-  }
-  mx /= points.length;
-  my /= points.length;
-  let num = 0;
-  let den = 0;
-  for (const [x, y] of points) {
-    num += (x - mx) * (y - my);
-    den += (x - mx) * (x - mx);
-  }
-  if (den === 0) return NaN;
-  return num / den;
+  return count === 0 ? 0 : total / count;
 }
 
 interface Game {
@@ -82,83 +78,116 @@ interface Game {
   visits: number;
   favorites: number;
   avg_session_min: number;
+  days_since_release: number;
   daily_visits: number[];
 }
 
+// Conservative daily growth multiplier: the smallest log-slope between
+// consecutive blocks of the 14-day window, as a per-day factor.
+function dailyGrowth(daily: number[]): number {
+  const cuts = [0, 3, 7, 10, 14];
+  const blockMeans: number[] = [];
+  for (let i = 0; i + 1 < cuts.length; i++) {
+    blockMeans.push(nonzeroMean(daily.slice(cuts[i], cuts[i + 1])));
+  }
+  let slowest = Infinity;
+  for (let i = 1; i < blockMeans.length; i++) {
+    const prev = blockMeans[i - 1];
+    const next = blockMeans[i];
+    if (prev > 0 && next > 0) {
+      const slope = Math.log(next / prev) / 4;
+      if (slope < slowest) slowest = slope;
+    }
+  }
+  if (slowest === Infinity) return 1;
+  return Math.exp(slowest);
+}
+
+function projectVisits(game: Game): number {
+  const daily = game.daily_visits;
+  const level = median(daily.slice(-7));
+  if (level <= 0) return 0;
+
+  const nonzeroDays = daily.filter((v) => v > 0).length;
+  const cap = nonzeroDays < NEW_GAME_NONZERO_DAYS ? NEW_GAME_CAP : LEVEL_CAP;
+  const maxDaily = Math.pow(cap, 1 / HORIZON_DAYS);
+  const rate = Math.min(dailyGrowth(daily), maxDaily);
+
+  let projected = 0;
+  let today = level;
+  for (let t = 0; t < HORIZON_DAYS; t++) {
+    today *= rate;
+    projected += today;
+  }
+
+  const favShare = game.visits > 0 ? game.favorites / game.visits : 0;
+  let quality = 0.6 + 8 * favShare + 0.02 * game.avg_session_min;
+  if (quality < 0.6) quality = 0.6;
+  if (quality > 1.7) quality = 1.7;
+  return projected * quality;
+}
+
 function rankGames(games: Game[]): string[] {
-  // Platform drift from the established games only: they cannot break
-  // out, so their movement is a clean read of the week's health.
-  const established = games.filter((g) => g.visits >= ELIGIBLE_BELOW);
-  let drift = 1;
-  if (established.length > 0) {
-    let first = 0;
-    let last = 0;
-    for (const g of established) {
-      const d = g.daily_visits;
-      if (d.length >= 3) {
-        first += d[0] + d[1] + d[2];
-        last += d[d.length - 3] + d[d.length - 2] + d[d.length - 1];
-      }
-    }
-    if (first > 0) drift = last / first;
-  }
-  if (drift < DEAD_WEEK_DRIFT) return [];
-
-  const scored: Array<{ id: string; ratio: number }> = [];
+  // Dead-week gate: aggregate trend of the established games.
+  let firstTotal = 0;
+  let lastTotal = 0;
+  let established = 0;
   for (const g of games) {
-    if (g.visits >= ELIGIBLE_BELOW) continue;
+    if (g.visits < ELIGIBLE_MAX) continue;
     const d = g.daily_visits;
-    if (!Array.isArray(d) || d.length === 0) continue;
-    const level = median(d.slice(-7));
-    if (level <= 0) continue;
-
-    const half = Math.floor(d.length / 2);
-    const earlyDays = d.slice(0, half).map((_, i) => i);
-    const lateDays = d.slice(half).map((_, i) => i + half);
-    let early = logSlope(earlyDays, d.slice(0, half));
-    let late = logSlope(lateDays, d.slice(half));
-    const overall = logSlope(d.map((_, i) => i), d);
-    if (Number.isNaN(early)) early = Number.isNaN(overall) ? 0 : overall;
-    if (Number.isNaN(late)) late = Number.isNaN(overall) ? 0 : overall;
-    const sustained = Math.min(early, late);
-
-    const nonzeroDays = d.filter((v) => v > 0).length;
-    const cap = nonzeroDays < SHORT_HISTORY_DAYS ? SHORT_HISTORY_CAP : GROWTH_CAP;
-    let multiplier = 1;
-    if (sustained > 0) {
-      multiplier = Math.min(cap, Math.exp(GROWTH_SLOPE * sustained));
-    }
-
-    const favRatio = g.visits > 0 ? g.favorites / g.visits : 0;
-    let quality = 1 + 0.6 * (favRatio - 0.05) * 5 + 0.3 * (g.avg_session_min - 15) / 20;
-    if (quality < 0.6) quality = 0.6;
-    if (quality > 1.7) quality = 1.7;
-
-    const need = TARGET - g.visits;
-    if (need <= 0) continue;
-    const projection = 30 * level * multiplier * quality;
-    const ratio = projection / need;
-    if (ratio >= PICK_RATIO) scored.push({ id: g.id, ratio });
+    if (d.length < 3) continue;
+    firstTotal += d[0] + d[1] + d[2];
+    lastTotal += d[d.length - 3] + d[d.length - 2] + d[d.length - 1];
+    established += 1;
+  }
+  if (established > 0 && firstTotal > 0 && lastTotal / firstTotal < DEAD_WEEK_RATIO) {
+    return [];
   }
 
-  scored.sort((a, b) => b.ratio - a.ratio || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const scored: { id: string; score: number }[] = [];
+  for (const g of games) {
+    if (g.visits >= ELIGIBLE_MAX) continue;
+    const projected = projectVisits(g);
+    if (projected <= 0) continue;
+    const score = projected / (BREAKOUT_AT - g.visits);
+    if (score >= SCORE_THRESHOLD) scored.push({ id: g.id, score });
+  }
+  scored.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
   return scored.slice(0, MAX_PICKS).map((s) => s.id);
 }
 
 function main(): void {
-  mkdirSync(OUTPUT_DIR, { recursive: true });
-  const files = readdirSync(INPUT_DIR).filter((f) => f.endsWith(".in")).sort();
-  for (const file of files) {
-    const raw = readFileSync(join(INPUT_DIR, file), "utf8");
-    const snap = JSON.parse(raw) as { games?: Game[] };
-    const games: Game[] = Array.isArray(snap.games) ? snap.games : [];
-    const ranked = rankGames(games);
-    const outPath = join(OUTPUT_DIR, file.replace(/\.in$/, ".out"));
-    writeFileSync(outPath, JSON.stringify({ ranked }) + "\n", "utf8");
+  const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+  fs.mkdirSync(outputDir, { recursive: true });
+
+  let entries: string[] = [];
+  try {
+    entries = fs
+      .readdirSync(inputDir)
+      .filter((name) => name.endsWith(".in"))
+      .sort();
+  } catch {
+    entries = [];
+  }
+
+  for (const name of entries) {
+    const id = name.slice(0, -".in".length);
+    let ranked: string[] = [];
     try {
-      chmodSync(outPath, 0o644);
+      const raw = fs.readFileSync(path.join(inputDir, name), "utf8");
+      const snapshot = JSON.parse(raw) as { games?: Game[] };
+      const games = Array.isArray(snapshot.games) ? snapshot.games : [];
+      ranked = rankGames(games);
     } catch {
-      // Grader-owned output paths may refuse chmod; the file is written.
+      ranked = [];
+    }
+    const outPath = path.join(outputDir, id + ".out");
+    fs.writeFileSync(outPath, JSON.stringify({ ranked }) + "\n", "utf8");
+    try {
+      fs.chmodSync(outPath, 0o644);
+    } catch {
+      // A read-only output mount still leaves a valid answer file.
     }
   }
 }
